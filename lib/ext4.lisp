@@ -16,6 +16,7 @@
 ;;;;   (ext4-journal-state fs)       -> :none, :clean or :needs-recovery
 ;;;;
 ;;;; Writing (lib/ext4-write.lisp): EXT4-REPLAY-JOURNAL, EXT4-WRITE-FILE.
+;;;; Shrinking (lib/ext4-resize.lisp): EXT4-SHRINK, EXT4-SHRINK-PLAN, EXT4-LARGEST-SHRINK.
 ;;;;
 ;;;; Paths are "/"-separated from the root; symlinks inside a path are followed
 ;;;; (relative and absolute), up to 40 of them.  TYPE is :file :directory :symlink
@@ -40,7 +41,9 @@
            #:ext4-lookup #:ext4-stat #:ext4-directory #:ext4-read-file #:ext4-read-link
            #:ext4-journal-state #:ext4-block-size #:ext4-label #:ext4-uuid #:ext4-features
            ;; writing, lib/ext4-write.lisp
-           #:ext4-write-file #:ext4-replay-journal #:ext4-crc32c))
+           #:ext4-write-file #:ext4-replay-journal #:ext4-crc32c
+           ;; shrinking, lib/ext4-resize.lisp
+           #:ext4-shrink #:ext4-shrink-plan #:ext4-largest-shrink))
 
 (in-package #:fs-ext4)
 

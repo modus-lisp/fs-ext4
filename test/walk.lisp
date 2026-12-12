@@ -5,8 +5,12 @@
   (load (merge-pathnames "../lib/ext4.lisp" (directory-namestring *load-truename*))))
 (defun slurp (p) (with-open-file (s p :element-type '(unsigned-byte 8))
                    (let ((v (make-array (file-length s) :element-type '(unsigned-byte 8)))) (read-sequence v s) v)))
+(defun file-device (path)
+  (let ((s (open path :element-type '(unsigned-byte 8))))
+    (fs-ext4:make-ext4-device :read (lambda (off n) (let ((v (make-array n :element-type '(unsigned-byte 8))))
+                                                     (file-position s off) (read-sequence v s) v)))))
 (defun crc (v) (logxor #xFFFFFFFF (fs-ext4:ext4-crc32c v)))
-(let* ((fs (fs-ext4:ext4-open (slurp (car (last sb-ext:*posix-argv*))))) (lines nil))
+(let* ((fs (fs-ext4:ext4-open (file-device (car (last sb-ext:*posix-argv*))))) (lines nil))
   (labels ((walk (dir)
              (dolist (e (fs-ext4:ext4-directory fs dir))
                (destructuring-bind (name type ino) e

@@ -5,7 +5,8 @@
 ;;;;           test/run-write.sh to check with debugfs.
 (let ((*standard-output* (make-broadcast-stream)) (*error-output* (make-broadcast-stream)))
   (load (merge-pathnames "../lib/ext4.lisp" (directory-namestring *load-truename*)))
-  (load (merge-pathnames "../lib/ext4-write.lisp" (directory-namestring *load-truename*))))
+  (load (merge-pathnames "../lib/ext4-write.lisp" (directory-namestring *load-truename*)))
+  (load (merge-pathnames "../lib/ext4-resize.lisp" (directory-namestring *load-truename*))))
 (defun slurp (p) (with-open-file (s p :element-type '(unsigned-byte 8))
                    (let ((v (make-array (file-length s) :element-type '(unsigned-byte 8)))) (read-sequence v s) v)))
 (defun spit (p v) (with-open-file (s p :element-type '(unsigned-byte 8) :direction :output :if-exists :supersede)
@@ -13,15 +14,32 @@
 (defun bytes (n seed)
   (let ((v (make-array n :element-type '(unsigned-byte 8))) (x seed))
     (dotimes (i n v) (setq x (mod (+ (* x 1103515245) 12345) 2147483648)) (setf (aref v i) (ldb (byte 8 16) x)))))
+(defun file-device (path)
+  "An ext4 device on the image file PATH, read and written in place."
+  (let ((s (open path :direction :io :element-type '(unsigned-byte 8) :if-exists :overwrite)))
+    (fs-ext4:make-ext4-device
+     :read (lambda (off n) (let ((v (make-array n :element-type '(unsigned-byte 8))))
+                             (file-position s off) (read-sequence v s) v))
+     :write (lambda (off octets) (file-position s off) (write-sequence octets s))
+     :flush (lambda () (finish-output s))
+     :size (file-length s))))
 (defun text (s) (fs-ext4::%utf8-octets s))
-(let* ((args (member-if (lambda (a) (member a '("replay" "files") :test #'string=)) sb-ext:*posix-argv*))
+(let* ((args (member-if (lambda (a) (member a '("replay" "files" "shrink") :test #'string=)) sb-ext:*posix-argv*))
        (mode (first args)) (image (second args)) (out (third args))
-       (vec (slurp image))
-       (fs (fs-ext4:ext4-open vec)))
+       (fs (fs-ext4:ext4-open (file-device image))))
   (cond
+    ((string= mode "shrink")             ; shrink IMAGE GROUPS|max
+     (let* ((nb (cond ((string= out "max") (fs-ext4:ext4-largest-shrink fs))
+                      ((char= (char out 0) #\=) (parse-integer out :start 1))
+                      (t
+                    (+ (fs-ext4::fs-first-data-block fs) (* (parse-integer out) (fs-ext4::fs-blocks-per-group fs))))))
+            (plan (fs-ext4:ext4-shrink-plan fs nb)))
+       (format t "PLAN ~s~%" plan)
+       (unless (eq (first plan) :refused)
+         (fs-ext4:ext4-shrink fs nb)
+         (format t "SHRUNK ~d~%" nb))))
     ((string= mode "replay")
-     (format t "REPLAYED ~d~%" (fs-ext4:ext4-replay-journal fs))
-     (spit image vec))
+     (format t "REPLAYED ~d~%" (fs-ext4:ext4-replay-journal fs)))
     (t
      (let ((manifest nil) (k 0) (skipped 0))
        (flet ((put (path data)
@@ -54,5 +72,4 @@
          (incf k))
        (with-open-file (s (format nil "~a/manifest" out) :direction :output :if-exists :supersede :external-format :utf-8)
          (dolist (m manifest) (when (stringp m) (write-line m s))))
-       (spit image vec)
        (format t "WROTE ~d SKIPPED ~d~%" k skipped)))))
