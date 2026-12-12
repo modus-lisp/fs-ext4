@@ -41,7 +41,8 @@
            #:ext4-lookup #:ext4-stat #:ext4-directory #:ext4-read-file #:ext4-read-link
            #:ext4-journal-state #:ext4-block-size #:ext4-label #:ext4-uuid #:ext4-features
            ;; writing, lib/ext4-write.lisp
-           #:ext4-write-file #:ext4-replay-journal #:ext4-crc32c
+           #:ext4-write-file #:ext4-write-range #:ext4-truncate #:ext4-mkdir #:ext4-delete
+           #:ext4-rename #:ext4-symlink #:ext4-link #:ext4-sync #:ext4-replay-journal #:ext4-crc32c
            ;; shrinking, lib/ext4-resize.lisp
            #:ext4-shrink #:ext4-shrink-plan #:ext4-largest-shrink))
 
@@ -127,7 +128,10 @@
   overlay                 ; block -> octets, the journal's replayed blocks (EQL table) or NIL
   journal                 ; :none :clean :needs-recovery
   journal-info            ; plist from the journal scan
-  csum-seed)
+  csum-seed
+  tx                      ; while an operation runs: block -> octets it has written (EQL table)
+  tx-freed                ; ... and the blocks it freed, not to be reused before it commits
+  (cache (make-hash-table)))  ; block -> octets read or written (the device's, after any commit)
 
 (defconstant +incompat-filetype+ #x2)
 (defconstant +incompat-recover+ #x4)
@@ -154,10 +158,20 @@
 
 (defun %dev-read (fs off n) (funcall (ext4-device-read (fs-dev fs)) off n))
 
+(defvar *ext4-cache-blocks* 4096 "Blocks a filesystem keeps read (it starts over when full).")
+
 (defun %read-block (fs b)
-  "Block B's octets (fresh): the journal's copy where a replay overlay has one."
-  (let ((o (and (fs-overlay fs) (gethash b (fs-overlay fs)))))
-    (if o (copy-seq o) (%dev-read fs (* b (fs-block-size fs)) (fs-block-size fs)))))
+  "Block B's octets (fresh): what the running operation wrote there, else the journal's
+   copy where a replay overlay has one, else the device's."
+  (let ((o (or (and (fs-tx fs) (gethash b (fs-tx fs)))
+               (and (fs-overlay fs) (gethash b (fs-overlay fs)))
+               (gethash b (fs-cache fs)))))
+    (if o
+        (copy-seq o)
+        (let ((v (%dev-read fs (* b (fs-block-size fs)) (fs-block-size fs))))
+          (when (>= (hash-table-count (fs-cache fs)) *ext4-cache-blocks*) (clrhash (fs-cache fs)))
+          (setf (gethash b (fs-cache fs)) (copy-seq v))
+          v))))
 
 (defun ext4-open (source)
   "Open the ext2/3/4 filesystem in SOURCE: an octet vector holding the partition, or
@@ -521,6 +535,11 @@
         (unless (= (%be32 jsb 0) +jbd2-magic+) (error "ext4: the journal has no jbd2 superblock"))
         (let ((start (%be32 jsb #x1C)))
           (setf (fs-journal fs) (if (zerop start) :clean :needs-recovery))
+          (when (and (zerop start) (logtest (fs-incompat fs) +incompat-recover+))
+            ;; an empty journal, RECOVER still set (stopped between emptying the journal and
+            ;; clearing the flag): recovery has nothing to replay, but is still owed
+            (setf (fs-journal fs) :needs-recovery (fs-overlay fs) (make-hash-table)
+                  (fs-journal-info fs) (list :next-sequence (%be32 jsb #x18))))
           (when (and (plusp start) (logtest (fs-incompat fs) +incompat-recover+))
             (%journal-scan fs jsb jmap))
           (when (and (plusp start) (not (logtest (fs-incompat fs) +incompat-recover+)))

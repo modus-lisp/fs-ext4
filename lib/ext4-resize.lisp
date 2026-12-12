@@ -146,6 +146,6 @@
                      (replace b copy :start1 0)
                      (%write-block fs first b))
                    (loop for blk in gdt for k from 1
-                         do (%dev-write fs (* (+ first k) bs) blk)))))
+                         do (%home-write fs (+ first k) blk)))))
     (%dev-flush fs)
     new-block-count))
