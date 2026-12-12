@@ -9,4 +9,4 @@
   :description "Pure Common Lisp ext2/ext3/ext4 reader and writer, journal replay included."
   :version "0.1.0"
   :serial t
-  :components ((:file "lib/ext4")))
+  :components ((:file "lib/ext4") (:file "lib/ext4-write")))

@@ -15,6 +15,8 @@
 ;;;;   (ext4-read-link fs path)      -> a symlink's target, or NIL
 ;;;;   (ext4-journal-state fs)       -> :none, :clean or :needs-recovery
 ;;;;
+;;;; Writing (lib/ext4-write.lisp): EXT4-REPLAY-JOURNAL, EXT4-WRITE-FILE.
+;;;;
 ;;;; Paths are "/"-separated from the root; symlinks inside a path are followed
 ;;;; (relative and absolute), up to 40 of them.  TYPE is :file :directory :symlink
 ;;;; :char :block :fifo :socket or :unknown.
