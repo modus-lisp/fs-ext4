@@ -1,0 +1,23 @@
+":" ; exec "${LISP:-sbcl}" --script "$0" "$@"
+;;;; bin/test -- fs-ext4's tests, offline: filesystems this library formats in memory,
+;;;; worked through every operation, crashed at every write, and checked.  No host tools;
+;;;; the test/run-*.sh oracles (e2fsprogs) are run by hand.
+;;;; Exits 0 only if every check passed.  `bin/test --help'.
+
+(require :asdf)
+(when (intersection (uiop:command-line-arguments) '("-h" "--help") :test #'string=)
+  (format t "usage: bin/test~%~%Run fs-ext4's offline test suite.  No host tools, no network.~%~%~
+             environment:~%  LISP   the Lisp to run on (default: sbcl)~%")
+  (uiop:quit 0))
+
+(let* ((repo (uiop:pathname-parent-directory-pathname (uiop:pathname-directory-pathname *load-truename*)))
+       (ql (merge-pathnames "quicklisp/setup.lisp" (user-homedir-pathname))))
+  (unless (or (find-package "QL") (not (probe-file ql))) (load ql))
+  (asdf:initialize-source-registry
+   ;; fs-ext4 needs nothing but itself
+   `(:source-registry (:directory ,repo) :inherit-configuration)))
+
+(uiop:quit (handler-case (progn (handler-bind ((warning #'muffle-warning))
+                                  (asdf:test-system "fs-ext4"))
+                                0)
+             (error (e) (format t "~&fs-ext4: FAILED: ~a~%" e) 1)))

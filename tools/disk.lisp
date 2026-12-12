@@ -1,17 +1,20 @@
 ;;;; tools/disk.lisp DEVICE ACTION [ARGS...] -- fs-ext4 on a whole disk (a device or image file).
 ;;;;
-;;;; The filesystem is MBR partition 1 unless PART=N is given as the first argument.
+;;;; The filesystem is MBR partition 1 unless PART=N is given as the first argument;
+;;;; PART=0 is the whole device (an image of just a filesystem).
 ;;;;   info                    journal state, size, features, groups, the partition table
 ;;;;   replay                  replay the journal to the disk
 ;;;;   plan BLOCKS|max         what a shrink to BLOCKS would do
 ;;;;   shrink BLOCKS           shrink the filesystem (not the partition)
 ;;;;   cat PATH                a file's bytes to standard output
 ;;;;   put PATH LOCALFILE      write a file
+;;;;   ls PATH, mkdir PATH, rm PATH, mv FROM TO, ln -s TARGET PATH
+;;;;   format [BLOCK-SIZE [LABEL]]   make an empty ext4 filesystem there
 ;;;;   mbr-resize N SECTORS    set partition N's size in the MBR
 ;;;;   mbr-add N START SECTORS TYPE   add partition N (TYPE hex, e.g. EF)
 ;;;; Run: modus --script tools/disk.lisp /dev/sda info   (or sbcl --script ...)
 (let ((*standard-output* (make-broadcast-stream)) (*error-output* (make-broadcast-stream)))
-  (dolist (f '("../lib/ext4.lisp" "../lib/ext4-write.lisp" "../lib/ext4-resize.lisp"))
+  (dolist (f '("../lib/ext4.lisp" "../lib/ext4-write.lisp" "../lib/ext4-resize.lisp" "../lib/ext4-format.lisp"))
     (load (merge-pathnames f (directory-namestring *load-truename*)))))
 
 (defun disk-open (path &optional write)
@@ -34,9 +37,11 @@
 (defun part-device (s part write)
   "An ext4 device on partition PART of the open disk S."
   (let* ((mbr (disk-read s 0 512))
-         (p (or (find part (mbr-parts mbr) :key #'first) (error "no partition ~d" part)))
+         (p (if (zerop part)
+                (list 0 0 0 (floor (file-length s) 512))
+                (or (find part (mbr-parts mbr) :key #'first) (error "no partition ~d" part))))
          (base (* 512 (third p))))
-    (unless (= (fs-ext4::%u16 mbr 510) #xAA55) (error "no MBR"))
+    (unless (or (zerop part) (= (fs-ext4::%u16 mbr 510) #xAA55)) (error "no MBR"))
     (fs-ext4:make-ext4-device
      :read (lambda (off n) (disk-read s (+ base off) n))
      :write (and write (lambda (off octets) (file-position s (+ base off)) (write-sequence octets s)))
@@ -50,7 +55,7 @@
   (when (and args (eql 0 (search "PART=" (first args))))
     (setq part (parse-integer (first args) :start 5) args (rest args)))
   (destructuring-bind (dev action &rest more) args
-    (let* ((write (member action '("replay" "shrink" "put" "mbr-resize" "mbr-add") :test #'string=))
+    (let* ((write (member action '("replay" "shrink" "put" "mbr-resize" "mbr-add" "mkdir" "rm" "mv" "ln" "format") :test #'string=))
            (s (disk-open dev write)))
       (flet ((fs () (fs-ext4:ext4-open (part-device s part write))))
         (cond
@@ -80,6 +85,17 @@
            (let ((data (with-open-file (i (second more) :element-type '(unsigned-byte 8))
                          (let ((v (make-array (file-length i) :element-type '(unsigned-byte 8)))) (read-sequence v i) v))))
              (format t "inode ~d~%" (fs-ext4:ext4-write-file (fs) (first more) data))))
+          ((string= action "ls")
+           (dolist (e (fs-ext4:ext4-directory (fs) (or (first more) "/")))
+             (format t "~10a ~8d ~a~%" (second e) (third e) (first e))))
+          ((string= action "mkdir") (format t "inode ~d~%" (fs-ext4:ext4-mkdir (fs) (first more))))
+          ((string= action "rm") (fs-ext4:ext4-delete (fs) (first more)))
+          ((string= action "mv") (fs-ext4:ext4-rename (fs) (first more) (second more)))
+          ((string= action "ln") (format t "inode ~d~%" (fs-ext4:ext4-symlink (fs) (third more) (second more))))
+          ((string= action "format")
+           (let ((fs (fs-ext4:ext4-format (part-device s part t) :block-size (if more (parse-integer (first more)) 4096)
+                                          :label (or (second more) ""))))
+             (format t "made: ~d blocks of ~d, ~d groups~%" (fs-ext4::fs-block-count fs) (fs-ext4:ext4-block-size fs) (fs-ext4::fs-groups fs))))
           ((or (string= action "mbr-resize") (string= action "mbr-add"))
            (let* ((mbr (disk-read s 0 512)) (n (parse-integer (first more))) (o (+ 446 (* 16 (1- n)))))
              (if (string= action "mbr-resize")

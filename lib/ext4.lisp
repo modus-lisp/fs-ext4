@@ -44,7 +44,9 @@
            #:ext4-write-file #:ext4-write-range #:ext4-truncate #:ext4-mkdir #:ext4-delete
            #:ext4-rename #:ext4-symlink #:ext4-link #:ext4-sync #:ext4-replay-journal #:ext4-crc32c
            ;; shrinking, lib/ext4-resize.lisp
-           #:ext4-shrink #:ext4-shrink-plan #:ext4-largest-shrink))
+           #:ext4-shrink #:ext4-shrink-plan #:ext4-largest-shrink
+           ;; lib/ext4-format.lisp, lib/ext4-mount.lisp
+           #:ext4-format #:ext4-filesystem #:ext4-device-size))
 
 (in-package #:fs-ext4)
 

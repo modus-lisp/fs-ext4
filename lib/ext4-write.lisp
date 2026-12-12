@@ -199,6 +199,8 @@
   (%dev-flush fs) t)
 
 (defun %commit (fs)
+  ;; the superblock's counts, as the operation left them, go with its blocks
+  (when (plusp (hash-table-count (fs-tx fs))) (%sb-write fs))
   (let* ((tx (fs-tx fs))
          (blocks (let ((l nil)) (maphash (lambda (b v) (declare (ignore v)) (push b l)) tx) (sort l #'<)))
          (geo (and blocks (%journal-geometry fs))))
@@ -407,8 +409,9 @@
   (let ((groups (loop for k from 0 below (fs-groups fs) collect (mod (+ goal-group k) (fs-groups fs))))
         (chosen nil) (left n))
     ;; first a group with one run that holds them all; else the biggest runs anywhere
-    (flet ((usable (g) (not (and (%uninit-bg-p fs) (logtest (%gd-flags fs g) +bg-block-uninit+))))
-           (bitmap (g) (%read-block fs (%gd-block-bitmap fs g))))
+    (flet ((usable (g) (not (and (%uninit-bg-p fs) (logtest (%gd-flags fs g) +bg-block-uninit+)
+                                 (logtest (fs-incompat fs) +incompat-meta-bg+))))
+           (bitmap (g) (%block-bitmap fs g)))
       (dolist (g groups)
         (when (and (usable g) (>= (%gd-free-blocks fs (%gd fs g)) n))
           (let ((r (%free-runs-in-group fs g (bitmap g) n)))
@@ -427,6 +430,30 @@
     (%mark-blocks fs chosen t)
     (sort chosen #'< :key #'car)))
 
+;;; A group mke2fs left BLOCK_UNINIT has no bitmap written: its bitmap is what the
+;;; kernel's ext4_init_block_bitmap makes -- the superblock copy and descriptor table
+;;; (with the blocks reserved to grow it) where the group has them, the group's own
+;;; bitmaps and inode table where they lie inside it, and the bits past the end.  The
+;;; group's first write stores it and clears the flag.
+
+(defun %block-uninit-p (fs g) (and (%uninit-bg-p fs) (logtest (%gd-flags fs g) +bg-block-uninit+)))
+
+(defun %block-bitmap (fs g)
+  (if (not (%block-uninit-p fs g))
+      (%read-block fs (%gd-block-bitmap fs g))
+      (let* ((bs (fs-block-size fs)) (bm (%octets bs)) (base (%group-first-block fs g))
+             (n (%group-block-count fs g)))
+        (flet ((mark (b) (when (and (>= b base) (< b (+ base n))) (%set-bit bm (- b base) t))))
+          (when (%group-has-super-p fs g)
+            (loop for b from base
+                    below (+ base 1 (ceiling (* (fs-groups fs) (fs-desc-size fs)) bs) (%u16 (fs-sb fs) #xCE))
+                  do (mark b)))
+          (mark (%gd-block-bitmap fs g)) (mark (%gd-inode-bitmap fs g))
+          (let ((it (%gd-inode-table fs g)))
+            (dotimes (k (ceiling (* (fs-inodes-per-group fs) (fs-inode-size fs)) bs)) (mark (+ it k))))
+          (loop for i from n below (* 8 bs) do (%set-bit bm i t)))
+        bm)))
+
 (defun %mark-blocks (fs runs used)
   "Set (USED t) or clear the bitmap bits of RUNS ((START . LENGTH) ...), keeping the
    descriptors' and superblock's free counts.  Freed blocks are not reused before the
@@ -438,12 +465,13 @@
                (when (and (not used) (fs-tx-freed fs)) (setf (gethash b (fs-tx-freed fs)) t))))
     (maphash
      (lambda (g blocks)
-       (let* ((gd (copy-seq (%gd fs g))) (bm (%read-block fs (%gd-block-bitmap fs g)))
+       (let* ((gd (copy-seq (%gd fs g))) (bm (%block-bitmap fs g))
               (base (%group-first-block fs g)) (k 0))
          (dolist (b blocks)
            (let ((i (- b base)))
              (unless (eq (%bit bm i) used) (%set-bit bm i used) (incf k))))
          (%gd-set-field fs gd #x0C #x2C 16 (+ (%gd-free-blocks fs gd) (if used (- k) k)))
+         (%put16 gd #x12 (logandc2 (%u16 gd #x12) +bg-block-uninit+))
          (%bitmap-store fs g :block bm gd)
          (%gd-put fs g gd)
          (incf total (if used (- k) k))))
@@ -457,16 +485,22 @@
   (let ((ipg (fs-inodes-per-group fs)) (first-ino (if (zerop (%u32 (fs-sb fs) 76)) 11 (%u32 (fs-sb fs) 84))))
     (dotimes (k (fs-groups fs) (error "ext4: no free inodes"))
       (let* ((g (mod (+ goal-group k) (fs-groups fs))) (gd (copy-seq (%gd fs g))))
-        (when (and (plusp (%gd-free-inodes fs gd))
-                   (not (and (%uninit-bg-p fs) (logtest (%u16 gd #x12) +bg-inode-uninit+))))
-          (let* ((bm (%read-block fs (%gd-inode-bitmap fs g)))
-                 (used-limit (if (%uninit-bg-p fs) (- ipg (%gd-itable-unused fs gd)) ipg))
+        (when (plusp (%gd-free-inodes fs gd))
+          (let* ((uninit (and (%uninit-bg-p fs) (logtest (%u16 gd #x12) +bg-inode-uninit+)))
+                 ;; an INODE_UNINIT group's bitmap was never written: all free
+                 (bm (if uninit
+                         (let ((b (%octets (fs-block-size fs))))
+                           (loop for i from ipg below (* 8 (fs-block-size fs)) do (%set-bit b i t))
+                           b)
+                         (%read-block fs (%gd-inode-bitmap fs g))))
+                 (used-limit (cond (uninit 0) ((%uninit-bg-p fs) (- ipg (%gd-itable-unused fs gd))) (t ipg)))
                  (idx (or (loop for i from 0 below used-limit
                                 when (and (not (%bit bm i)) (>= (+ (* g ipg) i 1) first-ino)) return i)
                           ;; past the initialized part: take the next slot, one more in use
                           (and (< used-limit ipg) (not (%bit bm used-limit)) used-limit))))
             (when idx
               (%set-bit bm idx t)
+              (when uninit (%put16 gd #x12 (logandc2 (%u16 gd #x12) +bg-inode-uninit+)))
               (%gd-set-field fs gd #x0E #x2E 16 (1- (%gd-free-inodes fs gd)))
               (when directory (%gd-set-field fs gd #x10 #x30 16 (1+ (%gd-used-dirs fs gd))))
               (when (and (%uninit-bg-p fs) (>= idx used-limit))
@@ -1087,11 +1121,21 @@
     (%dir-add fs dir-ino name ino 1 time)
     ino))
 
+(defvar *link-chain* nil)
+
 (defun %file-ino (fs path &key create (mode #o644) (uid 0) (gid 0) (time (%now)))
   (multiple-value-bind (dino name) (%parent-dir fs path)
     (let ((e (%entry fs dino name)))
       (cond ((and e (eq (second e) :symlink))
-             (let ((target (ext4-lookup fs path))) (or target (error "ext4: ~s is a dangling link" path))))
+             (or (ext4-lookup fs path)
+                 ;; a dangling link: open(O_CREAT) makes its target
+                 (let* ((target (%symlink-target fs (%inode fs (third e))))
+                        (to (if (and (plusp (length target)) (char= (char target 0) #\/))
+                                target
+                                (format nil "~a/~a" (%split-parent path) target))))
+                   (when (> (length *link-chain*) 40) (error "ext4: too many levels of symbolic links at ~s" path))
+                   (let ((*link-chain* (cons path *link-chain*)))
+                     (%file-ino fs to :create create :mode mode :uid uid :gid gid :time time)))))
             (e (unless (eq (%inode-type (%inode fs (third e))) :file) (error "ext4: ~s is not a regular file" path))
                (third e))
             (create (%make-file fs dino name mode uid gid time))
@@ -1117,11 +1161,24 @@
     (when moved
       (multiple-value-bind (runs) (let ((*ino-hint* ino)) (%write-into fs in 0 moved))
         (%set-extents fs ino in runs) (%set-size in (length moved))))
+    (when (> pos (%inode-size fs in)) (%zero-tail fs in))
     (multiple-value-bind (runs allocated) (let ((*ino-hint* ino)) (%write-into fs in pos octets))
       (when (or allocated moved) (%set-extents fs ino in runs))
       (%set-size in (max (%inode-size fs in) (+ pos (length octets))))
       (%set-times in '(:mtime :ctime) time)
       (%inode-put fs ino in))))
+
+(defun %zero-tail (fs in)
+  "Zero the bytes past the end of IN's last block, before the file grows over them.
+   They are past the end until the operation commits, so a crash cannot show them."
+  (let* ((bs (fs-block-size fs)) (size (%inode-size fs in)) (lb (floor size bs)))
+    (when (plusp (mod size bs))
+      (let ((r (find-if (lambda (r) (and (<= (first r) lb) (< lb (+ (first r) (third r))))) (%mapping fs in))))
+        (when (and r (not (fourth r)))
+          (let* ((pb (+ (second r) (- lb (first r)))) (blk (%read-block fs pb)))
+            (unless (every #'zerop (subseq blk (mod size bs)))
+              (fill blk 0 :start (mod size bs))
+              (%write-data-blocks fs pb blk))))))))
 
 (defun %truncate-ino (fs ino size time)
   (let* ((in (%inode fs ino)) (moved (%prepare-contents fs ino in)) (bs (fs-block-size fs)))
@@ -1132,14 +1189,9 @@
     (when (< size (%inode-size fs in))
       (multiple-value-bind (keep drop) (%runs-cut (%mapping fs in) (ceiling size bs))
         (when drop (%mark-blocks fs drop nil))
-        (%set-extents fs ino in keep)
-        ;; the cut block's tail reads as zeros if the file grows again
-        (when (plusp (mod size bs))
-          (let ((pb (%logical->physical keep (floor size bs))))
-            (when (and pb (not (fourth (find-if (lambda (r) (and (<= (first r) (floor size bs)) (< (floor size bs) (+ (first r) (third r))))) keep))))
-              (let ((blk (%read-block fs pb)))
-                (fill blk 0 :start (mod size bs))
-                (%write-data-blocks fs pb blk)))))))
+        (%set-extents fs ino in keep)))
+    ;; the old last block's bytes past the end are zeroed when the file grows over them
+    (when (> size (%inode-size fs in)) (%zero-tail fs in))
     (%set-size in size)
     (%set-times in '(:mtime :ctime) time)
     (%inode-put fs ino in)))
