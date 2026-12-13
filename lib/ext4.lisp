@@ -133,6 +133,8 @@
   csum-seed
   tx                      ; while an operation runs: block -> octets it has written (EQL table)
   tx-freed                ; ... and the blocks it freed, not to be reused before it commits
+  tx-freed-groups         ; ... and the groups those lie in (EQL table)
+  (alloc-hints (make-hash-table))  ; group -> (FIRST-FREE . LONGEST-RUN-OR-NIL), see %alloc-blocks
   (cache (make-hash-table)))  ; block -> octets read or written (the device's, after any commit)
 
 (defconstant +incompat-filetype+ #x2)

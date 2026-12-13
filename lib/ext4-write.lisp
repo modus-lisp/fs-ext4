@@ -178,7 +178,8 @@
       (let ((sb (copy-seq (fs-sb fs)))
             (shape (list (fs-block-count fs) (fs-groups fs) (fs-inode-count fs)))
             (done nil))
-        (setf (fs-tx fs) (make-hash-table) (fs-tx-freed fs) (make-hash-table))
+        (setf (fs-tx fs) (make-hash-table) (fs-tx-freed fs) (make-hash-table)
+              (fs-tx-freed-groups fs) (make-hash-table))
         (unwind-protect
              (multiple-value-prog1 (funcall fn)
                (%commit fs)
@@ -187,8 +188,9 @@
             ;; thrown away: nothing of it reached the disk's metadata
             (setf (fs-sb fs) sb)
             (destructuring-bind (b g i) shape
-              (setf (fs-block-count fs) b (fs-groups fs) g (fs-inode-count fs) i)))
-          (setf (fs-tx fs) nil (fs-tx-freed fs) nil)
+              (setf (fs-block-count fs) b (fs-groups fs) g (fs-inode-count fs) i))
+            (clrhash (fs-alloc-hints fs)))      ; the bitmaps it set are not set after all
+          (setf (fs-tx fs) nil (fs-tx-freed fs) nil (fs-tx-freed-groups fs) nil)
           (clrhash (fs-gd-cache fs))))))
 
 (defmacro %with-tx ((fs) &body body) `(%run-tx ,fs (lambda () ,@body)))
@@ -398,18 +400,49 @@
   "Is block BASE+I in use -- by the bitmap BM, or freed by the running transaction?"
   (or (%bit bm i) (and (fs-tx-freed fs) (gethash (+ base i) (fs-tx-freed fs)))))
 
+;;; Allocation hints, per group: (FIRST-FREE . LONGEST): every block before FIRST-FREE is
+;;; taken, and when LONGEST is not NIL no free run is longer.  Setting bits keeps both true;
+;;; freeing lowers FIRST-FREE and forgets LONGEST (%mark-blocks); an aborted transaction
+;;; forgets them all.  Without them every allocation rescanned each group from its start.
+
+(defun %hint-freed (fs g i)
+  (let ((h (gethash g (fs-alloc-hints fs))))
+    (when h (setf (gethash g (fs-alloc-hints fs)) (cons (min (car h) i) nil)))))
+
 (defun %free-runs-in-group (fs g bm want)
   "Free runs (START . LENGTH) of group G's bitmap BM, as absolute blocks; stops once a run
    of WANT is found (returning just that one)."
-  (let ((n (%group-block-count fs g)) (base (%group-first-block fs g)) (runs nil) (i 0))
-    (loop while (< i n)
-          do (if (%block-taken-p fs bm base i)
-                 (incf i)
-                 (let ((s i))
-                   (loop while (and (< i n) (not (%block-taken-p fs bm base i)) (< (- i s) 32768)) do (incf i))
-                   (when (>= (- i s) want) (return-from %free-runs-in-group (list (cons (+ base s) want))))
-                   (push (cons (+ base s) (- i s)) runs))))
+  (let* ((n (%group-block-count fs g)) (base (%group-first-block fs g)) (runs nil)
+         (hint (gethash g (fs-alloc-hints fs)))
+         (i (if hint (min (car hint) n) 0))
+         (freed (and (fs-tx-freed-groups fs) (gethash g (fs-tx-freed-groups fs))))
+         ;; the hint's FIRST-FREE counts blocks this transaction freed as free (they are, once
+         ;; it commits), and a group with such blocks gets no LONGEST
+         (first-clear nil) (longest 0))
+    (flet ((taken (i)
+             (cond ((%bit bm i) t)
+                   (t (unless first-clear (setq first-clear i))
+                      (and freed (gethash (+ base i) (fs-tx-freed fs)) t)))))
+      (loop while (< i n)
+            do (cond ((and (zerop (logand i 7)) (<= (+ i 8) n) (= (aref bm (ash i -3)) #xFF))
+                      (incf i 8))
+                     ((taken i) (incf i))
+                     (t
+                      (let ((s i))
+                        (loop while (and (< i n) (not (taken i)) (< (- i s) (min want 32768))) do (incf i))
+                        (setq longest (max longest (- i s)))
+                        (when (>= (- i s) want)
+                          (setf (gethash g (fs-alloc-hints fs)) (cons first-clear (and (not freed) hint (cdr hint))))
+                          (return-from %free-runs-in-group (list (cons (+ base s) want))))
+                        (push (cons (+ base s) (- i s)) runs))))))
+    ;; scanned to the end: the first free block, and (nothing freed here) the longest run
+    (setf (gethash g (fs-alloc-hints fs)) (cons (or first-clear n) (and (not freed) longest)))
     runs))
+
+(defun %group-may-hold (fs g n)
+  "Can group G hold a run of N, as far as its hint knows?"
+  (let ((h (gethash g (fs-alloc-hints fs))))
+    (not (and h (cdr h) (< (cdr h) n)))))
 
 (defvar *alloc-groups* nil
   "While a shrink moves things: how many groups (from 0) allocation may use.")
@@ -428,14 +461,19 @@
                                  (logtest (fs-incompat fs) +incompat-meta-bg+))))
            (bitmap (g) (%block-bitmap fs g)))
       (dolist (g groups)
-        (when (and (usable g) (>= (%gd-free-blocks fs (%gd fs g)) n))
+        (when (and (usable g) (>= (%gd-free-blocks fs (%gd fs g)) n) (%group-may-hold fs g n))
           (let ((r (%free-runs-in-group fs g (bitmap g) n)))
             (when (and r (= (cdr (first r)) n)) (setq chosen (list (first r)) left 0) (return)))))
       (when (plusp left)
-        (let ((all nil))
+        ;; the runs of the groups from the goal on, until they could hold N twice over:
+        ;; the biggest of those
+        (let ((all nil) (found 0))
           (dolist (g groups)
+            (when (>= found (* 2 n)) (return))
             (when (and (usable g) (plusp (%gd-free-blocks fs (%gd fs g))))
-              (setq all (append (%free-runs-in-group fs g (bitmap g) (1+ (fs-blocks-per-group fs))) all))))
+              (let ((r (%free-runs-in-group fs g (bitmap g) (1+ (fs-blocks-per-group fs)))))
+                (incf found (reduce #'+ r :key #'cdr))
+                (setq all (append r all)))))
           (setq all (sort all #'> :key #'cdr))
           (loop while (and (plusp left) all)
                 do (let ((r (pop all)))
@@ -478,6 +516,11 @@
       (loop for b from (car r) below (+ (car r) (cdr r))
             do (push b (gethash (floor (- b (fs-first-data-block fs)) (fs-blocks-per-group fs)) by-group))
                (when (and (not used) (fs-tx-freed fs)) (setf (gethash b (fs-tx-freed fs)) t))))
+    (unless used
+      (maphash (lambda (g blocks)
+                 (when (fs-tx-freed-groups fs) (setf (gethash g (fs-tx-freed-groups fs)) t))
+                 (%hint-freed fs g (- (reduce #'min blocks) (%group-first-block fs g))))
+               by-group))
     (maphash
      (lambda (g blocks)
        (let* ((gd (copy-seq (%gd fs g))) (bm (%block-bitmap fs g))
