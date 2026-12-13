@@ -79,8 +79,15 @@
              (format t "~s~%" (fs-ext4:ext4-shrink-plan fs n :move move))
              (when (string= action "shrink")
                (finish-output)
-               (let ((fs-ext4::*shrink-progress*
-                       (lambda (&rest r) (format t "~{~a~^ ~}~%" r) (finish-output))))
+               (let* ((last nil) (t0 (get-universal-time))
+                      (fs-ext4::*shrink-progress*
+                        ;; a line when the step or its whole percent changes
+                        (lambda (step done total)
+                          (let ((key (list step (and total (plusp total) (floor (* 100 done) total)))))
+                            (unless (equal key last)
+                              (setq last key)
+                              (format t "~ds ~(~a~) ~d~@[/~d~]~%" (- (get-universal-time) t0) step done total)
+                              (finish-output))))))
                  (format t "shrunk to ~d blocks~%" (fs-ext4:ext4-shrink fs n :move move))))))
           ((string= action "cat")
            (let ((d (fs-ext4:ext4-read-file (fs) (first more))))

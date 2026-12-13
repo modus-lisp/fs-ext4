@@ -346,7 +346,10 @@
             (loop while olds
                   do (%with-tx (fs)
                        (let ((batch nil))
-                         (loop while (and olds (< (length batch) 64)) do (push (pop olds) batch))
+                         (loop while (and olds (< (length batch) 64))
+                               ;; not (push (pop olds) batch): Modus's closure conversion misses
+                               ;; an assignment inside PUSH's value form (OLDS never shrinks)
+                               do (let ((o (car olds))) (setq olds (cdr olds)) (push o batch)))
                          (incf done (hash-table-count (%renumber-batch fs (nreverse batch) refs map)))))
                      (%progress :inodes done total)))
           ;; the superblock names some inodes (the journal's backup, last orphan): none moved
