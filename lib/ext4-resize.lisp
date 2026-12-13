@@ -143,11 +143,14 @@
               (when (and (plusp dind) (< dind new-block-count)) (push (cons dind 1) runs))
               ;; inode 7 all zeros (no checksum: e2fsck wants it empty)
               (destructuring-bind (blk . off) (%inode-location fs 7)
-                (let ((b (%read-block fs blk))) (fill b 0 :start off :end (+ off (fs-inode-size fs))) (%write-block fs blk b))))
+                (let ((b (%read-block fs blk))) (fill b 0 :start off :end (+ off (fs-inode-size fs))) (%write-block fs blk b)))))
+          ;; freed before the reserved count goes: a BLOCK_UNINIT group's bitmap is built from
+          ;; it, and with it zero the reserved blocks would read as free already (uncounted)
+          (%mark-blocks fs runs nil)
+          (when drop-resize
             (setf (fs-compat fs) (logandc2 (fs-compat fs) +compat-resize-inode+))
             (%put32 sb #x5C (fs-compat fs))
-            (%put16 sb #xCE 0))
-          (%mark-blocks fs runs nil))))
+            (%put16 sb #xCE 0)))))
     (%put32 sb #x248 0)                 ; s_overhead_clusters: the kernel's to work out again
     ;; 2. their descriptors: zeroed
     (loop for g from new-groups below old-groups
@@ -174,6 +177,14 @@
         (%put32 sb 8 (ldb (byte 32 0) nr))
         (when (logtest (fs-incompat fs) +incompat-64bit+) (%put32 sb #x154 (ash nr -32)))))
     (setf (fs-block-count fs) new-block-count (fs-groups fs) new-groups (fs-inode-count fs) (* new-groups ipg))
+    ;; the last group may not be BLOCK_UNINIT (e2fsck: "last group block bitmap
+    ;; uninitialized"): give it the bitmap it stands for, built for the new layout
+    (let ((last (1- new-groups)))
+      (when (%block-uninit-p fs last)
+        (let ((bm (%block-bitmap fs last)) (gd (copy-seq (%gd fs last))))
+          (%put16 gd #x12 (logandc2 (%u16 gd #x12) +bg-block-uninit+))
+          (%bitmap-store fs last :block bm gd)
+          (%gd-put fs last gd))))
     (%sb-write fs))
 
 (defun %write-backups (fs new-groups sb)

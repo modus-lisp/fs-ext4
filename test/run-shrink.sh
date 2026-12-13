@@ -22,6 +22,15 @@ ok_case() { # NAME SIZE GROUPS MKE2FS-ARGS... -- shrink must succeed and check c
   grep -q '^WROTE' "$T/$n.wlog" && /sbin/e2fsck -fn "$T/$n.img" > "$T/$n.fsck2" 2>&1 || why="$why writes after: $(tail -1 "$T/$n.wlog") $(grep -v '^Pass\|^e2fsck\|^ *$' "$T/$n.fsck2" 2>/dev/null | head -2 | tr '\n' '|')"
   [[ -z $why ]] && echo "ok   $n ($(grep -o 'PLAN.*' "$T/$n.log" | cut -c1-90))" || { echo "FAIL $n:$why"; fail=1; }
 }
+move_case() { # NAME SIZE GROUPS MKE2FS-ARGS... -- a moving shrink; e2fsck must have nothing to say
+  local n=$1 size=$2 g=$3; shift 3; mk "$n" "$size" "$@" || return
+  "$LISP" --script test/shrink-move.lisp "$T/$n.img" "$g" > "$T/$n.log" 2>&1
+  grep -q '^SHRUNK' "$T/$n.log" || { echo "FAIL $n: $(grep -m1 'REFUSED\|rror' "$T/$n.log")"; fail=1; return; }
+  local why=""
+  /sbin/e2fsck -fn "$T/$n.img" > "$T/$n.fsck" 2>&1 && ! grep -q 'Fix?' "$T/$n.fsck" || why="e2fsck: $(grep -v '^Pass\|^e2fsck\|^ *$' "$T/$n.fsck" | head -4 | tr '\n' '|')"
+  "$LISP" --script test/walk.lisp "$T/$n.img" 2>/dev/null | grep -v JOURNAL | diff -q - "$O/want" >/dev/null || why="$why walk differs"
+  [[ -z $why ]] && echo "ok   $n ($(grep -o 'PLAN.*' "$T/$n.log" | cut -c1-90))" || { echo "FAIL $n:$why"; fail=1; }
+}
 refused() { # NAME SIZE GROUPS MKE2FS-ARGS...
   local n=$1 size=$2 g=$3; shift 3; mk "$n" "$size" "$@" || return
   cp "$T/$n.img" "$T/$n.before"; shrink "$n" "$g"
@@ -33,6 +42,9 @@ ok_case noflex-4k    2560M max -t ext4 -O ^flex_bg          # each group's metad
 ok_case gdtcsum-32   2560M max -t ext4 -O ^64bit,^metadata_csum
 ok_case nojournal    2560M 12 -t ext4 -O ^has_journal
 ok_case flex-1k      300M max -t ext4 -b 1024
+# the descriptor table shrinks, so the resize inode goes and its reserved blocks are freed,
+# in backup groups that are still BLOCK_UNINIT; the new last group is BLOCK_UNINIT too
+move_case gdt-uninit 264M 32 -t ext4 -b 1024 -O ^64bit,^has_journal
 refused data-in-cut  2560M 10 -t ext4                       # the journal lies in group 10
 refused backup-group 2560M 9 -t ext4 -O ^has_journal        # would drop group 9's superblock copy
 refused gdt-shrinks  1100M 2 -t ext4 -b 1024 -O ^resize_inode  # 1 KB blocks: 32 descriptors a block
