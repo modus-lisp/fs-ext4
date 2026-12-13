@@ -59,6 +59,8 @@
          (put "/many/zz-another" (bytes 5000 3))
          (put "/many/ünï-ßig-名前" (bytes 77 9))     ; high bytes: the signed-char hash
          (dotimes (i 40) (put (format nil "/many/more-~d" i) (bytes i (+ 300 i))))
+         ;; enough long names to split htree leaves many times (the dx tail checksum)
+         (dotimes (i 300) (put (format nil "/many/split-~d-~a" i (make-string 48 :initial-element #\s)) (bytes (mod i 7) (+ 900 i))))
          (put "/sizes/f1024" (bytes 9000 4))        ; existing, grows
          (put "/sizes/f300001" (bytes 10 5))        ; existing, shrinks
          (put "/sizes/f0" (bytes 70000 6))          ; existing empty, grows

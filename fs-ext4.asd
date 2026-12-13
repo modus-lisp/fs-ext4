@@ -13,7 +13,7 @@
   :license "MIT"
   :version "0.2.0"
   :serial t
-  :components ((:file "lib/ext4") (:file "lib/ext4-write") (:file "lib/ext4-resize")
+  :components ((:file "lib/ext4") (:file "lib/ext4-write") (:file "lib/ext4-resize") (:file "lib/ext4-shrink-move")
                (:file "lib/ext4-format") (:file "lib/ext4-mount"))
   :in-order-to ((test-op (test-op "fs-ext4/test"))))
 

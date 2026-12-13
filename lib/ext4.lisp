@@ -146,6 +146,7 @@
 (defconstant +incompat-inline-data+ #x8000)
 (defconstant +incompat-encrypt+ #x10000)
 (defconstant +compat-has-journal+ #x4)
+(defconstant +compat-resize-inode+ #x10)
 (defconstant +ro-compat-sparse-super+ #x1)
 (defconstant +ro-compat-gdt-csum+ #x10)
 (defconstant +ro-compat-bigalloc+ #x200)

@@ -4,17 +4,19 @@
 ;;;; PART=0 is the whole device (an image of just a filesystem).
 ;;;;   info                    journal state, size, features, groups, the partition table
 ;;;;   replay                  replay the journal to the disk
-;;;;   plan BLOCKS|max         what a shrink to BLOCKS would do
-;;;;   shrink BLOCKS           shrink the filesystem (not the partition)
+;;;;   plan [--move] BLOCKS|max      what a shrink to BLOCKS would do (--move: move data and
+;;;;                                 inodes out of the cut instead of needing it empty)
+;;;;   shrink [--move] BLOCKS|max    shrink the filesystem (not the partition)
 ;;;;   cat PATH                a file's bytes to standard output
 ;;;;   put PATH LOCALFILE      write a file
 ;;;;   ls PATH, mkdir PATH, rm PATH, mv FROM TO, ln -s TARGET PATH
 ;;;;   format [BLOCK-SIZE [LABEL]]   make an empty ext4 filesystem there
 ;;;;   mbr-resize N SECTORS    set partition N's size in the MBR
 ;;;;   mbr-add N START SECTORS TYPE   add partition N (TYPE hex, e.g. EF)
+;;;;   mbr-del N               clear partition N's MBR entry
 ;;;; Run: modus --script tools/disk.lisp /dev/sda info   (or sbcl --script ...)
 (let ((*standard-output* (make-broadcast-stream)) (*error-output* (make-broadcast-stream)))
-  (dolist (f '("../lib/ext4.lisp" "../lib/ext4-write.lisp" "../lib/ext4-resize.lisp" "../lib/ext4-format.lisp"))
+  (dolist (f '("../lib/ext4.lisp" "../lib/ext4-write.lisp" "../lib/ext4-resize.lisp" "../lib/ext4-shrink-move.lisp" "../lib/ext4-format.lisp"))
     (load (merge-pathnames f (directory-namestring *load-truename*)))))
 
 (defun disk-open (path &optional write)
@@ -55,7 +57,7 @@
   (when (and args (eql 0 (search "PART=" (first args))))
     (setq part (parse-integer (first args) :start 5) args (rest args)))
   (destructuring-bind (dev action &rest more) args
-    (let* ((write (member action '("replay" "shrink" "put" "mbr-resize" "mbr-add" "mkdir" "rm" "mv" "ln" "format") :test #'string=))
+    (let* ((write (member action '("replay" "shrink" "put" "mbr-resize" "mbr-add" "mbr-del" "mkdir" "rm" "mv" "ln" "format") :test #'string=))
            (s (disk-open dev write)))
       (flet ((fs () (fs-ext4:ext4-open (part-device s part write))))
         (cond
@@ -71,12 +73,15 @@
            (let ((fs (fs)))
              (format t "replayed ~d blocks~%" (fs-ext4:ext4-replay-journal fs))
              (format t "journal now ~a~%" (fs-ext4:ext4-journal-state (fs-ext4:ext4-open (part-device s part nil))))))
-          ((string= action "plan")
-           (let* ((fs (fs)) (a (first more)))
-             (format t "~s~%" (fs-ext4:ext4-shrink-plan fs (if (string= a "max") (fs-ext4:ext4-largest-shrink fs) (parse-integer a))))))
-          ((string= action "shrink")
-           (let ((fs (fs)))
-             (format t "shrunk to ~d blocks~%" (fs-ext4:ext4-shrink fs (parse-integer (first more))))))
+          ((or (string= action "plan") (string= action "shrink"))
+           (let* ((fs (fs)) (move (equal (first more) "--move")) (a (if move (second more) (first more)))
+                  (n (if (string= a "max") (fs-ext4:ext4-largest-shrink fs :move move) (parse-integer a))))
+             (format t "~s~%" (fs-ext4:ext4-shrink-plan fs n :move move))
+             (when (string= action "shrink")
+               (finish-output)
+               (let ((fs-ext4::*shrink-progress*
+                       (lambda (&rest r) (format t "~{~a~^ ~}~%" r) (finish-output))))
+                 (format t "shrunk to ~d blocks~%" (fs-ext4:ext4-shrink fs n :move move))))))
           ((string= action "cat")
            (let ((d (fs-ext4:ext4-read-file (fs) (first more))))
              (unless d (error "no file ~a" (first more)))
@@ -96,6 +101,11 @@
            (let ((fs (fs-ext4:ext4-format (part-device s part t) :block-size (if more (parse-integer (first more)) 4096)
                                           :label (or (second more) ""))))
              (format t "made: ~d blocks of ~d, ~d groups~%" (fs-ext4::fs-block-count fs) (fs-ext4:ext4-block-size fs) (fs-ext4::fs-groups fs))))
+          ((string= action "mbr-del")
+           (let* ((mbr (disk-read s 0 512)) (o (+ 446 (* 16 (1- (parse-integer (first more)))))))
+             (fill mbr 0 :start o :end (+ o 16))
+             (file-position s 0) (write-sequence mbr s) (finish-output s)
+             (format t "partitions ~s~%" (mbr-parts (disk-read s 0 512)))))
           ((or (string= action "mbr-resize") (string= action "mbr-add"))
            (let* ((mbr (disk-read s 0 512)) (n (parse-integer (first more))) (o (+ 446 (* 16 (1- n)))))
              (if (string= action "mbr-resize")

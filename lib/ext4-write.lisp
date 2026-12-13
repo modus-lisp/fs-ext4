@@ -198,12 +198,18 @@
    (Each operation already ends with one.)"
   (%dev-flush fs) t)
 
+(defvar *tx-geometry* nil
+  "When set, the journal a commit goes through (as %journal-geometry gives it), rather than
+   the one the transaction's own inode 8 describes: moving the journal commits in the old.")
+(defvar *checkpoint-last* nil
+  "A block a commit's checkpoint writes after all the others, behind a flush of its own.")
+
 (defun %commit (fs)
   ;; the superblock's counts, as the operation left them, go with its blocks
   (when (plusp (hash-table-count (fs-tx fs))) (%sb-write fs))
   (let* ((tx (fs-tx fs))
          (blocks (let ((l nil)) (maphash (lambda (b v) (declare (ignore v)) (push b l)) tx) (sort l #'<)))
-         (geo (and blocks (%journal-geometry fs))))
+         (geo (and blocks (or *tx-geometry* (%journal-geometry fs)))))
     (when blocks
       (%dev-flush fs)                           ; 1. the data first
       (when (and geo (getf geo :compat-csum) (not (getf geo :v2)) (not (getf geo :v3)))
@@ -287,8 +293,11 @@
         (jwrite c))
       (%dev-flush fs)
       ;; 3. checkpoint
-      (dolist (b blocks) (%home-write fs b (gethash b tx)))
+      (dolist (b blocks) (unless (eql b *checkpoint-last*) (%home-write fs b (gethash b tx))))
       (%dev-flush fs)
+      (when (member *checkpoint-last* blocks)
+        (%home-write fs *checkpoint-last* (gethash *checkpoint-last* tx))
+        (%dev-flush fs))
       ;; 4. the journal empty again, RECOVER off
       (%jsb-write fs geo 0 (1+ seq))
       (%dev-flush fs)
@@ -402,11 +411,17 @@
                    (push (cons (+ base s) (- i s)) runs))))
     runs))
 
+(defvar *alloc-groups* nil
+  "While a shrink moves things: how many groups (from 0) allocation may use.")
+
+(defun %usable-groups (fs) (if *alloc-groups* (min *alloc-groups* (fs-groups fs)) (fs-groups fs)))
+
 (defun %alloc-blocks (fs n goal-group)
   "Allocate N blocks, as few runs as can be: ((START . LENGTH) ...), in block order.
    Marks them used in the bitmaps, descriptors and superblock."
   (when (zerop n) (return-from %alloc-blocks nil))
-  (let ((groups (loop for k from 0 below (fs-groups fs) collect (mod (+ goal-group k) (fs-groups fs))))
+  (let ((groups (let ((ng (%usable-groups fs)))
+                  (loop for k from 0 below ng collect (mod (+ (min goal-group (1- ng)) k) ng))))
         (chosen nil) (left n))
     ;; first a group with one run that holds them all; else the biggest runs anywhere
     (flet ((usable (g) (not (and (%uninit-bg-p fs) (logtest (%gd-flags fs g) +bg-block-uninit+)
@@ -483,8 +498,8 @@
 (defun %alloc-inode (fs goal-group directory)
   "A free inode number, marked used (and counted, as a directory when DIRECTORY)."
   (let ((ipg (fs-inodes-per-group fs)) (first-ino (if (zerop (%u32 (fs-sb fs) 76)) 11 (%u32 (fs-sb fs) 84))))
-    (dotimes (k (fs-groups fs) (error "ext4: no free inodes"))
-      (let* ((g (mod (+ goal-group k) (fs-groups fs))) (gd (copy-seq (%gd fs g))))
+    (dotimes (k (%usable-groups fs) (error "ext4: no free inodes"))
+      (let* ((g (mod (+ (min goal-group (1- (%usable-groups fs))) k) (%usable-groups fs))) (gd (copy-seq (%gd fs g))))
         (when (plusp (%gd-free-inodes fs gd))
           (let* ((uninit (and (%uninit-bg-p fs) (logtest (%u16 gd #x12) +bg-inode-uninit+)))
                  ;; an INODE_UNINIT group's bitmap was never written: all free
@@ -573,7 +588,6 @@
 
 ;;; ---- extents -------------------------------------------------------------------------------
 
-(defconstant +root-index-max+ 4)   ; leaf blocks an inode's root can index
 
 (defun %extent-entries (runs)
   "RUNS ((LOGICAL PHYSICAL LENGTH [UNINIT]) ...) cut to extents of at most 32768 blocks
@@ -620,38 +634,41 @@
 
 (defun %set-extents (fs ino in runs)
   "Make IN's i_block the extent tree of RUNS ((LOGICAL PHYSICAL LENGTH [UNINIT]) ...), the
-   old tree's own blocks freed: in the inode for up to 4 extents, else one level of leaf
-   blocks (allocated, written with their checksums).  Sets the block count.  IN's
-   generation must be set."
+   old tree's own blocks freed: in the inode for up to 4 extents, else as many levels of
+   blocks below it as the extents need (allocated, written with their checksums).  Sets
+   the block count (an xattr block counted in it).  IN's generation must be set."
   (let* ((bs (fs-block-size fs))
          (old-tree (and (logtest (%inode-flags in) +flag-extents+) (= (%u16 in #x28) #xF30A)
                         (nth-value 1 (%extent-tree-blocks fs in))))
          (entries (%extent-entries (sort (copy-list runs) #'< :key #'first)))
-         (per-leaf (floor (- bs 12) 12))
-         (leaves nil))
+         (per (floor (- bs 12) 12))
+         (tail (+ 12 (* 12 per)))
+         (ntree 0))
     (when old-tree (%mark-blocks fs old-tree nil))
     (fill in 0 :start #x28 :end (+ #x28 60))
-    (if (<= (length entries) 4)
-        (%put-extent-node in #x28 entries 4 0)
-        (let ((nleaves (ceiling (length entries) per-leaf)))
-          (when (> nleaves +root-index-max+)
-            (error "ext4: ~d extents need a deeper tree than this writer makes" (length entries)))
-          (setq leaves (loop for r in (%alloc-blocks fs nleaves (floor (1- ino) (fs-inodes-per-group fs)))
-                             nconc (loop for k from 0 below (cdr r) collect (+ (car r) k))))
-          (let ((index nil) (rest entries))
-            (dolist (lb leaves)
-              (let ((chunk (subseq rest 0 (min per-leaf (length rest))))
-                    (node (%octets bs)))
-                (setq rest (nthcdr (length chunk) rest))
-                (%put-extent-node node 0 chunk per-leaf 0)
-                (when (%metadata-csum-p fs)
-                  (let ((tail (+ 12 (* 12 per-leaf))))
-                    (%put32 node tail (ext4-crc32c node (%inode-seed fs ino in) 0 tail))))
-                (%write-block fs lb node)
-                (push (list (first (first chunk)) lb) index)))
-            (%put-extent-node in #x28 (nreverse index) 4 1))))
-    (let ((sectors (* (+ (length leaves) (reduce #'+ entries :key #'third)) (floor bs 512))))
-      (%put32 in #x1C (ldb (byte 32 0) sectors)) (%put16 in #x74 (ldb (byte 16 32) sectors)))
+    ;; bottom up: each level packs the one below into blocks of PER entries until the
+    ;; inode's 4 slots hold the top
+    (let ((level entries) (depth 0))
+      (loop while (> (length level) 4)
+            do (let* ((n (ceiling (length level) per))
+                      (blocks (loop for r in (%alloc-blocks fs n (floor (1- ino) (fs-inodes-per-group fs)))
+                                    nconc (loop for k from 0 below (cdr r) collect (+ (car r) k))))
+                      (up nil) (rest level))
+                 (incf ntree n)
+                 (dolist (b blocks)
+                   (let ((chunk (subseq rest 0 (min per (length rest)))) (node (%octets bs)))
+                     (setq rest (nthcdr (length chunk) rest))
+                     (%put-extent-node node 0 chunk per depth)
+                     (when (%metadata-csum-p fs)
+                       (%put32 node tail (ext4-crc32c node (%inode-seed fs ino in) 0 tail)))
+                     (%write-block fs b node)
+                     (push (list (first (first chunk)) b) up)))
+                 (setq level (nreverse up) depth (1+ depth))))
+      (%put-extent-node in #x28 level 4 depth))
+    (let* ((xattr (if (zerop (logior (%u32 in #x68) (%u16 in #x76))) 0 1))
+           (blocks (+ ntree xattr (reduce #'+ entries :key #'third)))
+           (count (if (logtest (%inode-flags in) #x40000) blocks (* blocks (floor bs 512)))))  ; HUGE_FILE: in blocks
+      (%put32 in #x1C (ldb (byte 32 0) count)) (%put16 in #x74 (ldb (byte 16 32) count)))
     (%put32 in #x20 (logior (logandc2 (%inode-flags in) +flag-inline-data+) +flag-extents+))))
 
 (defun %mapping (fs in)
@@ -938,6 +955,7 @@
       (when (<= (+ tail 8) (fs-block-size fs))
         (let ((c (ext4-crc32c node (%inode-seed fs dir-ino dir-in) 0 (+ at (* 8 count)))))
           (setq c (ext4-crc32c node c tail (+ tail 4)))
+          (setq c (ext4-crc32c (%octets 4) c))     ; and the checksum field, as zero (ext4_dx_csum)
           (%put32 node (+ tail 4) c)))))
   (%write-block fs pb node))
 

@@ -41,7 +41,7 @@ vector given to `ext4-open` is a read-only device.
 | `ext4-replay-journal fs` | writes a journal left needing recovery to the device |
 | `ext4-format device &key bytes block-size label uuid inode-ratio journal-blocks 64bit metadata-csum` | makes an empty filesystem and opens it |
 | `ext4-filesystem fs &key read-only` | a function of `(op path &rest args)`: the mount protocol below |
-| `ext4-shrink fs blocks`, `ext4-shrink-plan`, `ext4-largest-shrink` | shrinks by whole block groups |
+| `ext4-shrink fs blocks &key move`, `ext4-shrink-plan`, `ext4-largest-shrink` | shrinks by whole block groups; with `:move t`, moving what is in the way |
 | `ext4-journal-state`, `ext4-block-size`, `ext4-label`, `ext4-uuid`, `ext4-features` | about the filesystem |
 
 ## Crash safety
@@ -90,7 +90,17 @@ that needs recovery, as Linux's mount does.
   Inline-data files are moved out to extents when written.
 - **Format:** no flex_bg or resize_inode. Inode tables past group 0 are left lazy, as
   mke2fs's `lazy_itable_init` leaves them.
-- **Shrink:** whole empty block groups only; nothing is moved.
+- **Shrink:** by whole block groups. Without `:move`, the groups cut off must be empty.
+  With `:move t`, file blocks, extent-tree blocks, xattr blocks and the journal are moved
+  inside the new size and inodes are renumbered, their directory entries rewritten. Every step is a
+  journalled transaction: file moves of a few thousand blocks, renumbering 64 inodes at a time,
+  the journal's own move (committed through the old journal, inode 8 written home last), and
+  the final cut. Crashes at 59 points through a shrink of 19,000 writes (spread evenly, and
+  dense through the journal move and the cut) each left a filesystem e2fsck found clean, with
+  the same tree. Refused: block-mapped files and
+  reserved inodes past the cut, inline-data directories that would be renumbered, meta_bg,
+  a journal needing recovery, and a non-empty orphan list. The resize inode is dropped when
+  the descriptor table shrinks or a dropped group held a backup.
 
 ## Requirements
 
@@ -122,13 +132,17 @@ run on `$LISP`:
 | `test/run-ops.sh` | random operations against Linux's results (`test/model.py`), and crashes at every Nth write or flush, recovered by e2fsck and by `ext4-replay-journal` |
 | `test/run-format.sh` | `ext4-format` images checked by `e2fsck -fn` and `dumpe2fs`, then written to |
 | `test/run-shrink.sh` | shrinks, and the refusals |
+| `test/shrink-move.lisp`, `test/shrink-crash.lisp` | a moving shrink of an image; and one cut off at a chosen write, for e2fsck to judge |
 
 The filesystems `ext4-format` makes have also been mounted by Linux 6.18 (in QEMU):
 listed, written, unmounted, and still checked clean afterwards. A journal left by a
 crash mid-commit was replayed by the kernel to the same tree as `ext4-replay-journal`'s.
+Moving shrinks of kernel-filled images (3 GB 4K blocks with flex_bg, resize_inode and
+xattrs, 24 groups to 3; 1 GB 1K blocks, 128 groups to 29 with 2,433 inodes renumbered)
+mounted afterwards with the same listing, contents and xattrs, and e2fsck clean.
 
 `tools/disk.lisp` is a command line over a disk or image (`info`, `replay`, `plan`,
-`shrink`, `cat`, `put`, `ls`, `mkdir`, `rm`, `mv`, `ln`, `format`, and MBR edits; `PART=0`
+`shrink` (both with `--move`), `cat`, `put`, `ls`, `mkdir`, `rm`, `mv`, `ln`, `format`, and MBR edits; `PART=0`
 for an image holding just a filesystem).
 
 ## License
