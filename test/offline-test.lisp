@@ -121,12 +121,21 @@
 
 ;;; ---- the tree, as a list to compare
 
+(defvar *ranges* nil "Whether TREE reads each file by ranges too (not in the crash tests: hundreds of trees).")
+(defun ranges-as-whole (fs p whole)
+  "EXT4-READ-RANGE of the file P against its bytes WHOLE: the ends, and 24 places of many lengths."
+  (let ((n (length whole)))
+    (flet ((try (pos len) (check (equalp (ext4-read-range fs p pos len) (subseq whole (min pos n) (min n (+ pos len))))
+                                 "~a: ~d bytes from ~d" p len pos)))
+      (try 0 0) (try 0 n) (try 0 (+ n 10)) (try n 5) (try (+ n 5) 5) (try (max 0 (- n 1)) 1)
+      (dotimes (i 24) (try (random (+ n 1)) (random (ash 2 (random 18))))))))
+
 (defun tree (fs &optional (path "/"))
   (sort (loop for (name type) in (ext4-directory fs path)
               for p = (if (string= path "/") (concatenate 'string "/" name) (format nil "~a/~a" path name))
               unless (string= p "/lost+found")
                 append (cons (list p type (case type
-                                            (:file (let ((c (ext4-read-file fs p))) (list (length c) (ext4-crc32c c))))
+                                            (:file (let ((c (ext4-read-file fs p))) (when *ranges* (ranges-as-whole fs p c)) (list (length c) (ext4-crc32c c))))
                                             (:symlink (ext4-read-link fs p))))
                              (when (eq type :directory) (tree fs p))))
         #'string< :key #'first))
@@ -179,7 +188,7 @@
     (check (equal (mapcar #'first (ext4-directory fs "/")) '("lost+found")) "~a: a fresh root" label)
     (fsck fs)
     (workout fs)
-    (let ((before (tree fs)))
+    (let ((before (let ((*ranges* t)) (tree fs))))
       ;; cold: a fresh open of the bytes
       (let ((cold (ext4-open (disk-device disk))))
         (check (equal (tree cold) before) "~a: read back cold" label)
@@ -249,6 +258,22 @@
       (check (funcall ro :dir-p "/x/y/z") "read cold")
       (check (= -1 (funcall ro :mkdir "/nope")))
       (check (handler-case (progn (funcall ro :create "/nope") nil) (error () t)) "read-only refuses"))
+    ;; by parts: a file with a hole, read on and back, and never an old part after a write
+    (let ((want (make-array 3000000 :element-type '(unsigned-byte 8) :initial-element 0)) (at 0))
+      (replace want (octets 900000 7)) (replace want (octets 700000 8) :start1 2300000)
+      (funcall f :create "/big") (funcall f :write-bytes "/big" 0 want 0 900000) (funcall f :write-bytes "/big" 2300000 want 2300000 3000000)
+      (check (funcall f :parts "/big"))
+      (loop (destructuring-bind (b start end) (funcall f :read-part "/big" at 4096)
+              (when (= start end) (return))
+              (check (not (mismatch b want :start1 start :end1 end :start2 at :end2 (+ at (- end start)))) "a part at ~d" at)
+              (incf at (- end start))))
+      (check (= at 3000000) "read to the end")
+      (destructuring-bind (b start end) (funcall f :read-part "/big" 899990 20)
+        (check (and (>= (- end start) 20) (not (mismatch b want :start1 start :end1 (+ start 20) :start2 899990 :end2 900010)))))
+      (funcall f :write-byte "/big" 899991 (logxor 255 (aref want 899991)))
+      (destructuring-bind (b start end) (funcall f :read-part "/big" 899991 1)
+        (declare (ignore end)) (check (= (aref b start) (logxor 255 (aref want 899991))) "an old part after a write"))
+      (check (= 0 (funcall f :unlink "/big"))))
     (fsck fs)
     (format t "~&  the mount protocol~%")))
 

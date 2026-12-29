@@ -22,6 +22,9 @@
                        (:symlink (let ((tg (fs-ext4:ext4-read-link fs p)))
                                    (push (format nil "l ~a ~d ~d" p (length (fs-ext4::%utf8-octets tg)) (crc (fs-ext4::%utf8-octets tg))) lines)))
                        (:file (let ((d (fs-ext4:ext4-read-file fs p)))
+                                ;; by ranges, the same bytes
+                                (loop with n = (length d) for at = 0 then (+ at k) for k = 1 then (+ (* 3 k) 1) while (< at n)
+                                      do (unless (equalp (fs-ext4:ext4-read-range fs p at k) (subseq d at (min n (+ at k)))) (error "~a: range ~d ~d" p at k)))
                                 (push (format nil "f ~a ~d ~d" p (length d) (crc d)) lines)))
                        (t (push (format nil "? ~a 0 0" p) lines)))))))))
     (walk "/"))

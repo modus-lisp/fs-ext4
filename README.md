@@ -30,6 +30,7 @@ vector given to `ext4-open` is a read-only device.
 | `ext4-stat fs path &key follow` | plist `:inode :type :mode :size :links :uid :gid :atime :ctime :mtime :flags` |
 | `ext4-directory fs path` | `((NAME TYPE INODE) ...)`, without `.` and `..` |
 | `ext4-read-file fs path`, `ext4-read-link fs path` | contents, or a symlink's target |
+| `ext4-read-range fs path pos n` | N bytes from POS on: how a file larger than memory is read (the mount does this too) |
 | `ext4-write-file fs path octets &key mode uid gid mtime` | creates or replaces a file |
 | `ext4-write-range fs path pos octets` | writes into a file (made, grown, holes read as zeros) |
 | `ext4-truncate fs path size` | cuts or extends a file |

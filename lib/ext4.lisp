@@ -12,6 +12,7 @@
 ;;;;                                    :uid :gid :mtime ...), or NIL
 ;;;;   (ext4-directory fs path)      -> ((NAME TYPE INODE) ...), "." and ".." left out
 ;;;;   (ext4-read-file fs path)      -> the file's bytes, or NIL
+;;;;   (ext4-read-range fs path pos n) -> N of them from POS on, fewer at the end
 ;;;;   (ext4-read-link fs path)      -> a symlink's target, or NIL
 ;;;;   (ext4-journal-state fs)       -> :none, :clean or :needs-recovery
 ;;;;
@@ -38,7 +39,7 @@
 (defpackage #:fs-ext4
   (:use #:cl)
   (:export #:ext4-open #:make-ext4-device #:ext4-device-p
-           #:ext4-lookup #:ext4-stat #:ext4-directory #:ext4-read-file #:ext4-read-link
+           #:ext4-lookup #:ext4-stat #:ext4-directory #:ext4-read-file #:ext4-read-range #:ext4-read-link
            #:ext4-journal-state #:ext4-block-size #:ext4-label #:ext4-uuid #:ext4-features
            ;; writing, lib/ext4-write.lisp
            #:ext4-write-file #:ext4-write-range #:ext4-truncate #:ext4-mkdir #:ext4-delete
@@ -498,6 +499,40 @@
     (when ino
       (let ((in (%inode fs ino)))
         (when (eq (%inode-type in) :file) (%inode-data fs in))))))
+
+(defun %plain-blocks-p (fs b n)
+  "Whether blocks B .. B+N-1 are the device's: none waiting in an operation or a journal's overlay."
+  (flet ((none (table) (or (null table) (zerop (hash-table-count table))
+                           (loop for k from b below (+ b n) never (gethash k table)))))
+    (and (none (fs-tx fs)) (none (fs-overlay fs)))))
+
+(defun %inode-range (fs in pos n &optional (runs (%inode-runs fs in)))
+  "N bytes of an inode's contents from byte POS on, fewer where it ends.  Neighbouring blocks are one
+   read of the device, not kept in the block cache."
+  (let* ((size (%inode-size fs in)) (end (min size (+ pos n))) (bs (fs-block-size fs)))
+    (cond
+      ((>= pos end) (%octets 0))
+      ((logtest (%inode-flags in) +flag-inline-data+) (subseq (%inode-data fs in) pos end))
+      (t
+       (let ((out (%octets (- end pos))))
+         (dolist (r runs out)
+           (destructuring-bind (lb pb len uninit) r
+             (let ((from (max pos (* lb bs))) (to (min end (* (+ lb len) bs))))
+               (when (and (< from to) (not uninit))
+                 (let ((b (+ pb (- (floor from bs) lb))) (blocks (- (ceiling to bs) (floor from bs))))
+                   (if (%plain-blocks-p fs b blocks)
+                       (replace out (%dev-read fs (+ (* b bs) (mod from bs)) (- to from)) :start1 (- from pos))
+                       (dotimes (k blocks)
+                         (let* ((base (* (+ (floor from bs) k) bs)) (a (max from base)) (z (min to (+ base bs))))
+                           (replace out (%read-block fs (+ b k)) :start1 (- a pos) :start2 (- a base) :end2 (- z base)))))))))))))))
+
+(defun ext4-read-range (fs path pos n)
+  "N bytes of the regular file at PATH from byte POS on (symlinks followed), fewer where the file ends;
+   or NIL.  What a file larger than memory is read by."
+  (let ((ino (ext4-lookup fs path)))
+    (when ino
+      (let ((in (%inode fs ino)))
+        (when (eq (%inode-type in) :file) (%inode-range fs in pos n))))))
 
 (defun ext4-read-link (fs path)
   "The target of the symlink at PATH, or NIL."

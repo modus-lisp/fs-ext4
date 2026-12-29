@@ -14,6 +14,9 @@
 ;;;;   :size PATH          bytes, -1 for none or a directory
 ;;;;   :mtime PATH         seconds since 1970 (0 for none)
 ;;;;   :read PATH          the whole file, an octet vector
+;;;;   :parts PATH         T: a file is read by parts, not whole
+;;;;   :read-part PATH POS N   (BYTES START END): the file's bytes from POS on are BYTES' from START
+;;;;                       below END; none only at its end.  BYTES is good until the next operation.
 ;;;;   :create PATH        make it empty (and the directories above it); 0
 ;;;;   :write-byte PATH POS BYTE, :write-bytes PATH POS SEQ START END   bytes written
 ;;;;   :mkdir PATH         0 (directories above it too), -1 when it could not
@@ -55,10 +58,25 @@
              (ext4-mkdir fs path))
             ((not (eq (getf st :type) :directory)) (error "ext4: ~s is not a directory" path))))))
 
-(defun %mount-op (fs read-only op raw args)
+(defparameter *ext4-mount-part* (* 1024 1024) "The fewest bytes read at once from a file read on from where the last part ended.")
+(defparameter *ext4-mount-first-part* (* 64 1024) "The fewest when a read goes somewhere else: it may be all that is wanted there.")
+
+(defun %mount-read-part (fs part path pos n)
+  "(BYTES START END) for :READ-PART.  PART, (PATH FROM BYTES), is the last part read: kept until the mount writes."
+  (destructuring-bind (kept from bytes) part
+    (let ((here (equal path kept)))
+      (unless (and here (<= from pos) (< pos (+ from (length bytes))))
+        (let ((n (max n (if (and here (= pos (+ from (length bytes)))) *ext4-mount-part* *ext4-mount-first-part*))))
+          (setf bytes (or (ext4-read-range fs path pos n) (error "ext4: no file ~s" path)) from pos
+                (first part) path (second part) from (third part) bytes)))
+      (list bytes (- pos from) (length bytes)))))
+
+(defun %mount-op (fs read-only part op raw args)
   (let ((path (%mount-norm raw)))
     (flet ((st () (ignore-errors (ext4-stat fs path)))
            (writable () (when read-only (error "ext4: mounted read-only"))))
+      (when (member op '(:create :write-byte :write-bytes :unlink :rename))
+        (setf (first part) nil (third part) (%octets 0)))
       (ecase op
         (:exists (let ((s (st)))
                    (and s (or (eq (getf s :type) :directory)
@@ -68,6 +86,8 @@
         (:size (let ((s (st))) (if (and s (not (eq (getf s :type) :directory))) (getf s :size) -1)))
         (:mtime (or (getf (st) :mtime) 0))
         (:read (or (ext4-read-file fs path) (error "ext4: no file ~s" path)))
+        (:parts t)
+        (:read-part (%mount-read-part fs part path (first args) (second args)))
         (:readdir (let ((s (st)))
                     (unless (eq (getf s :type) :directory) (error "ext4: ~s is not a directory" path))
                     (mapcar #'first (ext4-directory fs path))))
@@ -93,8 +113,8 @@
    protocol above.  Unless READ-ONLY (or the device cannot write), a journal needing
    recovery is replayed now."
   (let ((read-only (or read-only (null (ext4-device-write (fs-dev fs)))))
-        (lock (%make-lock)))
+        (lock (%make-lock)) (part (list nil 0 (%octets 0))))
     (when (and (not read-only) (eq (ext4-journal-state fs) :needs-recovery))
       (ext4-replay-journal fs))
     (lambda (op path &rest args)
-      (%call-locked lock (lambda () (%mount-op fs read-only op path args))))))
+      (%call-locked lock (lambda () (%mount-op fs read-only part op path args))))))
